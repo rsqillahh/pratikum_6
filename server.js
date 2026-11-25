@@ -54,6 +54,35 @@ async function bentukMasuk(versi, input) {
  };
 }
 
+// ---------- versi ----------
+async function bentukKeluar(versi, item) {
+ if (versi === 'v2') {
+ return item;
+ }
+ const regions = await bacaRegions();
+ const region = regions.find((r) => r.id === item.regionId);
+ return {
+ id: item.id,
+ name: item.name,
+ region: region ? region.name : null,
+ category: item.category
+ };
+}
+async function bentukMasuk(versi, input) {
+ if (versi === 'v2' || input === null || typeof input !== 'object') {
+ return input;
+ }
+ const regions = await bacaRegions();
+ const region = regions.find((r) => r.name === input.region);
+ if (!region) {
+ throw buatError(400, 'region wajib diisi dengan nama region yang tersedia');
+ }
+ return {
+ name: input.name,
+ category: input.category,
+ regionId: region.id
+ };
+}
 
 // --- Helper Respons ---
 function kirimJSON(res, status, data) {
@@ -190,38 +219,43 @@ function wajibRole(pengguna, roleYangBoleh) {
 
 
 // --- Logika Destinasi ---
-async function periksaDestinasi(input) {
-    if (input == null || typeof input !== 'object' || Array.isArray(input)) {
-        throw buatError(400, 'Data destinasi harus berupa object');
-    }
-    const kurang = ['name', 'category'].filter(
-        (field) => typeof input[field] !== 'string' || input[field].trim() === ''
-    );
-    if (kurang.length > 0) {
-        throw buatError(400, `Field wajib belum diisi: ${kurang.join(', ')}`);
-    }
-
-    const regionId = Number(input.regionId);
-    const regions = await bacaRegions();
-    if (!regions.some((r) => r.id === regionId)) {
-        throw buatError(400, 'regionId wajib diisi dengan id region yang tersedia');
-    }
-
-    return {
-        name: input.name.trim(),
-        category: input.category.trim(),
-        regionId: regionId
-    };
+async function daftarDestinasi(req, res, url, versi) {
+ let data = await bacaData();
+ const kategori = url.searchParams.get('category');
+ if (kategori) {
+ data = data.filter((item) => item.category === kategori);
+ }
+ const hasil = [];
+ for (const item of data) {
+ hasil.push(await bentukKeluar(versi, item));
+ }
+ kirimJSON(res, 200, hasil);
 }
-
-async function buatDestinasi(input) {
-    const bersih = await periksaDestinasi(input);
-    const data = await bacaData();
-    const idBaru = data.length === 0 ? 1 : Math.max(...data.map((d) => d.id)) + 1;
-    const item = { id: idBaru, ...bersih };
-    data.push(item);
-    await simpanData(data);
-    return item;
+async function detailDestinasi(req, res, id, versi) {
+ const data = await bacaData();
+ const item = data.find((d) => d.id === id);
+ if (!item) {
+ return kirimError(res, 404, `Destinasi dengan id ${id} tidak ditemukan`);
+ }
+ kirimJSON(res, 200, await bentukKeluar(versi, item));
+}
+async function tambahDestinasi(req, res, versi) {
+ const input = await bentukMasuk(versi, await bacaBody(req));
+ const item = await buatDestinasi(input);
+ res.setHeader('Location', `/${versi}/destinations/${item.id}`);
+ kirimJSON(res, 201, await bentukKeluar(versi, item));
+}
+async function ubahDestinasi(req, res, id, versi) {
+ const body = await bacaBody(req);
+ const data = await bacaData();
+ const index = data.findIndex((d) => d.id === id);
+ if (index === -1) {
+ return kirimError(res, 404, `Destinasi dengan id ${id} tidak ditemukan`);
+ }
+ const bersih = await periksaDestinasi(await bentukMasuk(versi, body));
+ data[index] = { id: id, ...bersih };
+ await simpanData(data);
+ kirimJSON(res, 200, await bentukKeluar(versi, data[index]));
 }
 
 async function hapusDestinasiData(id) {
