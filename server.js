@@ -110,6 +110,61 @@ async function simpanData(data) {
     await fs.writeFile(DATA_FILE, JSON.stringify(data, null, 2), 'utf8');
 }
 
+// --- Validasi dan Pembuatan Destinasi ---
+
+async function periksaDestinasi(input) {
+    if (
+        !input ||
+        typeof input.name !== 'string' ||
+        !input.name.trim()
+    ) {
+        throw buatError(400, 'Nama destinasi wajib diisi');
+    }
+
+    if (
+        typeof input.category !== 'string' ||
+        !input.category.trim()
+    ) {
+        throw buatError(400, 'Kategori destinasi wajib diisi');
+    }
+
+    const regionId = Number(input.regionId);
+    const regions = await bacaRegions();
+
+    const region = regions.find((r) => r.id === regionId);
+
+    if (!region) {
+        throw buatError(400, 'Region tidak ditemukan');
+    }
+
+    return {
+        name: input.name.trim(),
+        category: input.category.trim(),
+        regionId: regionId
+    };
+}
+
+async function buatDestinasi(input) {
+    const bersih = await periksaDestinasi(input);
+
+    const data = await bacaData();
+
+    const idBaru = data.length > 0
+        ? Math.max(...data.map((d) => d.id)) + 1
+        : 1;
+
+    const item = {
+        id: idBaru,
+        ...bersih
+    };
+
+    data.push(item);
+
+    await simpanData(data);
+
+    return item;
+}
+
 async function bacaRegions() {
     try {
         const isi = await fs.readFile(REGION_FILE, 'utf8');
@@ -224,12 +279,24 @@ function wajibRole(pengguna, roleYangBoleh) {
 async function daftarDestinasi(req, res, url, versi) {
  let data = await bacaData();
  const kategori = url.searchParams.get('category');
+
  if (kategori) {
- data = data.filter((item) => item.category === kategori);
+  data = data.filter((item) => item.category === kategori);
  }
+
+ // Eksperimen 1: regionId hanya menjadi filter tambahan pada API v2.
+ // Jika parameter tidak dikirim, seluruh destinasi tetap ditampilkan.
+ if (versi === 'v2' && url.searchParams.has('regionId')) {
+  const regionId = Number(url.searchParams.get('regionId'));
+  if (!Number.isInteger(regionId) || regionId < 1) {
+   return kirimError(res, 400, 'regionId harus berupa bilangan bulat positif');
+  }
+  data = data.filter((item) => item.regionId === regionId);
+ }
+
  const hasil = [];
  for (const item of data) {
- hasil.push(await bentukKeluar(versi, item));
+  hasil.push(await bentukKeluar(versi, item));
  }
  kirimJSON(res, 200, hasil);
 }
@@ -273,12 +340,24 @@ async function hapusDestinasiData(id) {
 async function daftarDestinasi(req, res, url, versi) {
  let data = await bacaData();
  const kategori = url.searchParams.get('category');
+
  if (kategori) {
- data = data.filter((item) => item.category === kategori);
+  data = data.filter((item) => item.category === kategori);
  }
+
+ // Eksperimen 1: regionId hanya menjadi filter tambahan pada API v2.
+ // Jika parameter tidak dikirim, seluruh destinasi tetap ditampilkan.
+ if (versi === 'v2' && url.searchParams.has('regionId')) {
+  const regionId = Number(url.searchParams.get('regionId'));
+  if (!Number.isInteger(regionId) || regionId < 1) {
+   return kirimError(res, 400, 'regionId harus berupa bilangan bulat positif');
+  }
+  data = data.filter((item) => item.regionId === regionId);
+ }
+
  const hasil = [];
  for (const item of data) {
- hasil.push(await bentukKeluar(versi, item));
+  hasil.push(await bentukKeluar(versi, item));
  }
  kirimJSON(res, 200, hasil);
 }
@@ -358,7 +437,7 @@ async function tanganiLogin(req, res) {
  });
 }
 
-// --- GraphQL: Schema (Termasuk Eksperimen 1, 2, dan 4) ---
+// --- GraphQL: Schema (Eksperimen 3) ---
 const schema = buildSchema(`
 type Destination {
     id: ID!
@@ -376,7 +455,8 @@ type Region {
 
 type Weather {
     temperature: Float
-    windSpeed: Float
+    windSpeed: Float @deprecated(reason: "Gunakan windSpeedKmh sebagai pengganti.")
+    windSpeedKmh: Float
     humidity: Float
     time: String
 }
@@ -416,7 +496,8 @@ async function ambilCuaca(region) {
     return {
         temperature: hasil.current.temperature_2m,
         windSpeed: hasil.current.wind_speed_10m,
-        humidity: hasil.current.relative_humidity_2m, // Eksperimen 4
+        windSpeedKmh: hasil.current.wind_speed_10m,
+        humidity: hasil.current.relative_humidity_2m,
         time: hasil.current.time
     };
 }
@@ -444,7 +525,7 @@ function lengkapiDestinasi(item) {
     };
 }
 
-// --- GraphQL: Resolver (Termasuk Eksperimen 1, 2, dan 3) ---
+// --- GraphQL: Resolver ---
 const resolver = {
     destinations: async (args) => {
         let data = await bacaData();
@@ -548,50 +629,76 @@ async function router(req, res) {
  const segmen = url.pathname.split('/').filter(Boolean);
  const aplikasi = await periksaApiKey(req);
  console.log(` aplikasi: ${aplikasi.client}`);
+
  if (segmen[0] === 'login' && segmen.length === 1) {
- return tanganiLogin(req, res);
+  return tanganiLogin(req, res);
  }
  if (segmen[0] === 'graphql' && segmen.length === 1) {
- return tanganiGraphQL(req, res);
+  return tanganiGraphQL(req, res);
  }
- // Alamat REST wajib diawali versi: /v1/... atau /v2/...
- const versi = segmen[0];
- if (versi !== 'v1' && versi !== 'v2') {
- return kirimError(res, 404, 'Alamat harus diawali /v1 atau /v2');
+
+ // Eksperimen 2: tentukan versi dari URL atau header x-api-version.
+ // URL /v1/... dan /v2/... tetap diprioritaskan dan tetap berfungsi.
+ let versi;
+ let alamat;
+
+ if (segmen[0] === 'v1' || segmen[0] === 'v2') {
+  versi = segmen[0];
+  alamat = segmen.slice(1);
+ } else {
+  const headerVersi = req.headers['x-api-version'];
+  if (!headerVersi) {
+   return kirimError(
+    res,
+    400,
+    'Versi API wajib disebutkan. Gunakan awalan URL /v1 atau /v2, atau kirim header x-api-version dengan nilai 1 atau 2.'
+   );
+  }
+  if (headerVersi !== '1' && headerVersi !== '2') {
+   return kirimError(res, 400, 'Header x-api-version hanya menerima nilai 1 atau 2');
+  }
+  versi = `v${headerVersi}`;
+  alamat = segmen;
  }
- const alamat = segmen.slice(1);
+
  if (versi === 'v2' && alamat[0] === 'regions' && alamat.length <= 2) {
- return tanganiRegions(req, res, alamat);
+  return tanganiRegions(req, res, alamat);
  }
+
  if (versi === 'v1') {
- res.setHeader('Sunset', new Date(V1_BERAKHIR).toUTCString());
+  res.setHeader('Sunset', new Date(V1_BERAKHIR).toUTCString());
  }
- if (alamat[0] !== 'destinations' || alamat.length > 2) {
- return kirimError(res, 404, 'Endpoint tidak ditemukan');
+
+ if (alamat[0] !== 'destinations' || alamat.length > 2 || alamat.length === 0) {
+  return kirimError(res, 404, 'Endpoint tidak ditemukan');
  }
- // Endpoint koleksi: /v1/destinations dan /v2/destinations
+
+ // Endpoint koleksi: /v1/destinations, /v2/destinations,
+ // atau /destinations dengan header x-api-version.
  if (alamat.length === 1) {
- if (req.method === 'GET') return daftarDestinasi(req, res, url, versi);
- if (req.method === 'POST') {
- wajibLogin(bacaPengguna(req));
- return tambahDestinasi(req, res, versi);
+  if (req.method === 'GET') return daftarDestinasi(req, res, url, versi);
+  if (req.method === 'POST') {
+   wajibLogin(bacaPengguna(req));
+   return tambahDestinasi(req, res, versi);
+  }
+  res.setHeader('Allow', 'GET, POST');
+  return kirimError(res, 405, `Method ${req.method} tidak didukung pada endpoint ini`);
  }
- res.setHeader('Allow', 'GET, POST');
- return kirimError(res, 405, `Method ${req.method} tidak didukung pada endpoint ini`);
- }
- // Endpoint item: /v1/destinations/:id dan /v2/destinations/:id
+
+ // Endpoint item: /v1/destinations/:id, /v2/destinations/:id,
+ // atau /destinations/:id dengan header x-api-version.
  const id = Number(alamat[1]);
  if (!Number.isInteger(id) || id < 1) {
- return kirimError(res, 400, 'id harus berupa bilangan bulat positif');
+  return kirimError(res, 400, 'id harus berupa bilangan bulat positif');
  }
  if (req.method === 'GET') return detailDestinasi(req, res, id, versi);
  if (req.method === 'PUT') {
- wajibLogin(bacaPengguna(req));
- return ubahDestinasi(req, res, id, versi);
+  wajibLogin(bacaPengguna(req));
+  return ubahDestinasi(req, res, id, versi);
  }
  if (req.method === 'DELETE') {
- wajibRole(bacaPengguna(req), ['admin']);
- return hapusDestinasi(req, res, id);
+  wajibRole(bacaPengguna(req), ['admin']);
+  return hapusDestinasi(req, res, id);
  }
  res.setHeader('Allow', 'GET, PUT, DELETE');
  return kirimError(res, 405, `Method ${req.method} tidak didukung pada endpoint ini`);
